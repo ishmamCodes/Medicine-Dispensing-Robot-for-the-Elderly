@@ -1,0 +1,339 @@
+#include <Wire.h>
+#include <LiquidCrystal_I2C.h>
+#include <PN532_I2C.h>
+#include <PN532.h>
+#include <Servo.h>
+
+// --- LCD Display (16x2 I2C) ---
+LiquidCrystal_I2C lcd(0x27, 16, 2);
+
+// --- Servo Motor for dispensing medicine ---
+Servo medicineServo;
+
+// --- Speaker for audio cues ---
+const int speakerPin = 10;
+
+// --- Two IR Sensor Pins for line following ---
+const int IR_SENSOR_LEFT = 2;
+const int IR_SENSOR_RIGHT = 3;
+
+// --- Motor Driver Pins (L298N) ---
+#define MOTOR_SPEED 180
+const int leftMotorPin1 = 7;
+const int leftMotorPin2 = 8;
+const int rightMotorPin1 = 11;
+const int rightMotorPin2 = 12;
+const int enableRightMotor = 6;
+const int enableLeftMotor = 5;
+
+// --- Servo Control Pin ---
+const int servoPin = 9;
+
+// --- NFC Reader Setup ---
+PN532_I2C pn532_i2c(Wire);
+PN532 nfc(pn532_i2c);
+
+// --- Time Handling Variables ---
+unsigned long startMillis;
+unsigned long medicineInterval = 20000UL;  // First delivery after 20 seconds
+int minuteController = 2;
+bool medicineDelivered = false;
+
+// --- Function Declarations ---
+void playSound(String event);
+void dispenseMedicine();
+void waitForRFID();  // updated declaration — removed (uint8_t address)
+void followLineToGoal();
+void returnToBase();
+void stopMotors();
+void rotateMotor(int rightMotorSpeed, int leftMotorSpeed);
+void heartbeatSound(int duration);
+
+void setup() {
+  Serial.begin(9600);
+
+  // --- LCD Initialization ---
+  lcd.begin();
+  lcd.backlight();
+  lcd.setCursor(0, 0);
+  lcd.print("System Rebooting");
+  playSound("heartbeat");
+  lcd.clear();
+
+  // --- Servo Initialization ---
+  medicineServo.attach(servoPin);
+  medicineServo.write(90);  // Neutral position
+
+  // --- Speaker Setup ---
+  pinMode(speakerPin, OUTPUT);
+
+  // --- Motor Driver Setup ---
+  pinMode(enableRightMotor, OUTPUT);
+  pinMode(rightMotorPin1, OUTPUT);
+  pinMode(rightMotorPin2, OUTPUT);
+
+  pinMode(enableLeftMotor, OUTPUT);
+  pinMode(leftMotorPin1, OUTPUT);
+  pinMode(leftMotorPin2, OUTPUT);
+
+  // --- IR Sensor Setup ---
+  pinMode(IR_SENSOR_RIGHT, INPUT);
+  pinMode(IR_SENSOR_LEFT, INPUT);
+  rotateMotor(0, 0);  // Stop motors
+
+  // --- NFC Reader Setup ---
+  Serial.println("NFC/RFID Reader Initializing...");
+  Wire.begin();
+  nfc.begin();
+
+  uint32_t versiondata = nfc.getFirmwareVersion();
+  if (!versiondata) {
+    Serial.println("Didn't find PN532 board");
+    lcd.setCursor(0, 1);
+    lcd.print("NFC not found!");
+    while (1);  // Halt if not found
+  }
+
+  // Enable NFC tag scanning
+  nfc.SAMConfig();
+
+  // --- Clock Start ---
+  startMillis = millis();
+}
+
+void loop() {
+  // --- Display Clock Time ---
+  unsigned long elapsed = millis() - startMillis;
+  int totalSeconds = elapsed / 1000;
+  int seconds = totalSeconds % 60;
+  int minutes = (totalSeconds / 60) % 60;
+  int hours = (totalSeconds / 3600) % 24;
+
+  char timeStr[17];
+  lcd.setCursor(0, 0);
+  sprintf(timeStr, "Time: %02d:%02d:%02d", hours, minutes, seconds);
+  lcd.print(timeStr);
+
+  // --- Check if time to deliver medicine ---
+  if (elapsed >= medicineInterval && !medicineDelivered) {
+    startDeliveryRoutine();
+    medicineDelivered = false;
+    medicineInterval = (60000UL * minuteController);
+    minuteController += 2;
+  }
+
+  delay(1000);  // Refresh clock every second
+}
+
+// --- Full delivery sequence ---
+void startDeliveryRoutine() {
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("Time for med!");
+  lcd.setCursor(0, 1);
+  lcd.print("Starting to Goal");
+
+  playSound("start");
+  followLineToGoal();     // Navigate to patient
+
+  lcd.clear();
+  lcd.print("Scan your ID...");
+  playSound("scan");
+  waitForRFID();          // NFC scan required
+
+  lcd.clear();
+  lcd.print("Dispensing...");
+  playSound("dispense");
+  dispenseMedicine();     // Dispense medicine
+
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("Done. Returning");
+  lcd.setCursor(0, 1);
+  lcd.print("Home...");
+  playSound("done");
+  returnToBase();         // Return to base
+}
+
+// --- Line-following for 30 seconds ---
+void followLineToGoal() {
+  unsigned long startTime = millis();
+  while (millis() - startTime < 30000) {
+    playSound("start");
+
+    int rightIRSensorValue = digitalRead(IR_SENSOR_RIGHT);
+    int leftIRSensorValue = digitalRead(IR_SENSOR_LEFT);
+
+    if (rightIRSensorValue == LOW && leftIRSensorValue == LOW) {
+      rotateMotor(MOTOR_SPEED, MOTOR_SPEED);  // Go straight
+    } else if (rightIRSensorValue == HIGH && leftIRSensorValue == LOW) {
+      rotateMotor(-MOTOR_SPEED, MOTOR_SPEED); // Turn right
+    } else if (rightIRSensorValue == LOW && leftIRSensorValue == HIGH) {
+      rotateMotor(MOTOR_SPEED, -MOTOR_SPEED); // Turn left
+    }
+    // If both sensors detect black, we do not stop here
+  }
+  stopMotors();
+}
+
+// --- Return to base after dispensing ---
+void returnToBase() {
+  stopMotors();
+  playSound("turn");
+
+  // Rotate 180 degrees
+  rotateMotor(-150, 150);
+  delay(1000);
+  stopMotors();
+
+  lcd.clear();
+  lcd.print("Returning home...");
+  followLineToGoal();
+}
+
+// --- Drive motor using PWM and direction control ---
+void rotateMotor(int rightMotorSpeed, int leftMotorSpeed) {
+  if (rightMotorSpeed < 0) {
+    digitalWrite(rightMotorPin1, LOW);
+    digitalWrite(rightMotorPin2, HIGH);
+  } else if (rightMotorSpeed > 0) {
+    digitalWrite(rightMotorPin1, HIGH);
+    digitalWrite(rightMotorPin2, LOW);
+  } else {
+    digitalWrite(rightMotorPin1, LOW);
+    digitalWrite(rightMotorPin2, LOW);
+  }
+
+  if (leftMotorSpeed < 0) {
+    digitalWrite(leftMotorPin1, LOW);
+    digitalWrite(leftMotorPin2, HIGH);
+  } else if (leftMotorSpeed > 0) {
+    digitalWrite(leftMotorPin1, HIGH);
+    digitalWrite(leftMotorPin2, LOW);
+  } else {
+    digitalWrite(leftMotorPin1, LOW);
+    digitalWrite(leftMotorPin2, LOW);
+  }
+
+  analogWrite(enableRightMotor, abs(rightMotorSpeed));
+  analogWrite(enableLeftMotor, abs(leftMotorSpeed));
+}
+
+// --- Stop all motor movement ---
+void stopMotors() {
+  digitalWrite(leftMotorPin1, LOW);
+  digitalWrite(leftMotorPin2, LOW);
+  digitalWrite(rightMotorPin1, LOW);
+  digitalWrite(rightMotorPin2, LOW);
+}
+
+// --- Wait for RFID scan (UPDATED) ---
+void waitForRFID() {
+  boolean success = false;
+  uint8_t uid[7];
+  uint8_t uidLength;
+
+  lcd.setCursor(0, 1);
+  lcd.print("Waiting for tag");
+
+  unsigned long start = millis();
+  while (millis() - start < 10000) {  // Wait for up to 10 seconds
+    success = nfc.readPassiveTargetID(PN532_MIFARE_ISO14443A, uid, &uidLength);
+
+    if (success) {
+      Serial.println("Tag detected!");
+      lcd.setCursor(0, 1);
+      lcd.print("User Verified!");
+      playSound("tag_detected");
+      delay(4000);
+      return;
+    }
+  }
+
+  // Timeout - no tag scanned
+  lcd.setCursor(0, 1);
+  lcd.print("No tag found   ");
+  playSound("error");
+  delay(3000);
+}
+
+// --- Dispense medicine using servo ---
+void dispenseMedicine() {
+  medicineServo.write(180);  // Push
+  delay(300);
+  medicineServo.write(90);   // Neutral
+  delay(2000);
+  medicineServo.write(0);    // Pull back
+  delay(300);
+  medicineServo.write(90);   // Neutral
+  delay(2000);
+  playSound("dispense_complete");
+}
+
+// --- Play sound events using buzzer ---
+void playSound(String event) {
+  noTone(speakerPin);
+
+  if (event == "start") {
+    for (int i = 200; i <= 800; i += 100) {
+      tone(speakerPin, i, 100);
+      delay(120);
+    }
+  } else if (event == "scan") {
+    tone(speakerPin, 600, 100); delay(100);
+    tone(speakerPin, 900, 100); delay(100);
+    tone(speakerPin, 300, 100);
+  } else if (event == "dispense") {
+    for (int i = 0; i < 3; i++) {
+      tone(speakerPin, 300 + (i * 200), 80);
+      delay(100);
+    }
+  } else if (event == "done") {
+    tone(speakerPin, 523, 200); delay(220);
+    tone(speakerPin, 659, 200); delay(220);
+    tone(speakerPin, 784, 400);
+  } else if (event == "tag_detected") {
+    tone(speakerPin, 1047, 150); delay(170);
+    tone(speakerPin, 1175, 150); delay(170);
+    tone(speakerPin, 1319, 300);
+  } else if (event == "dispense_complete") {
+    for (int i = 800; i >= 200; i -= 50) {
+      tone(speakerPin, i, 50);
+      delay(60);
+    }
+  } else if (event == "error") {
+    for (int i = 0; i < 3; i++) {
+      tone(speakerPin, 300, 150);
+      delay(200);
+    }
+  } else if (event == "moving") {
+    tone(speakerPin, 150, 500);
+  } else if (event == "turn") {
+    tone(speakerPin, 800, 80);
+  } else if (event == "continue") {
+    tone(speakerPin, 440, 0);
+  } else if (event == "heartbeat") {
+    heartbeatSound(5000);
+  } else {
+    tone(speakerPin, 440, 200);
+  }
+
+  if (event != "continue") delay(300);
+}
+
+// --- Simulated heartbeat sound at boot ---
+void heartbeatSound(int duration) {
+  unsigned long startTime = millis();
+  while (millis() - startTime < duration) {
+    tone(speakerPin, 600, 100); delay(120);
+    tone(speakerPin, 400, 80); delay(100);
+    noTone(speakerPin); delay(600);
+
+    if (millis() - startTime >= duration) break;
+
+    tone(speakerPin, 550, 80); delay(100);
+    tone(speakerPin, 380, 60); delay(80);
+    noTone(speakerPin); delay(800);
+  }
+  noTone(speakerPin);
+}
